@@ -1,13 +1,15 @@
-# V1.1 更新步驟
+# Hyperliquid 作戰中心 V1.2
 
-1. 解壓縮 ZIP。
-2. 回到 GitHub repository，選 Add file → Upload files。
-3. 把整個 `app` 資料夾拖入上傳區。
-4. 確認路徑包含：
-   - app/page.js
-   - app/globals.css
-   - app/layout.js
-   - app/api/dashboard/route.js
-5. Commit message：`Update dashboard to V1.1`
-6. 按 Commit changes。
-7. 等待 Vercel 自動重新部署約 1–3 分鐘。
+## 新增：OI／Funding 異動掃描器
+
+- 讀取 Hyperliquid 全部永續市場，而非只顯示成交量前 12 名。
+- 每 15 分鐘在瀏覽器本機保存一次市場快照。
+- 可比較 15 分鐘、1 小時、4 小時的價格與 OI 變化。
+- 顯示 Funding 當前值與變化。
+- 依 OI、價格、Funding、成交量產生透明規則式異常分數。
+- 可搜尋幣種、設定最低成交量與只看異常市場。
+- 快照只存在目前瀏覽器，最多保留 48 小時，不上傳錢包或個人資料。
+
+## 使用方式
+
+首次開啟會建立第一份快照。約 15 分鐘後可使用 15m 比較；1 小時與 4 小時比較會隨時間累積。網站每 5 分鐘自動更新，但快照約每 15 分鐘保存一次。

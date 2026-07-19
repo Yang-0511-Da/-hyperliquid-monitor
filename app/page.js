@@ -13,6 +13,99 @@ const DEFAULT_POSITION = {
   reserve: 1000
 };
 
+const MARKET_SNAPSHOT_KEY = 'hl-market-snapshots-v1';
+const SNAPSHOT_INTERVAL_MS = 15 * 60 * 1000;
+const SNAPSHOT_RETENTION_MS = 48 * 60 * 60 * 1000;
+
+function readMarketSnapshots() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(MARKET_SNAPSHOT_KEY) || '[]');
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveMarketSnapshot(markets) {
+  if (!Array.isArray(markets) || !markets.length) return readMarketSnapshots();
+  const now = Date.now();
+  let snapshots = readMarketSnapshots().filter((item) => item?.ts >= now - SNAPSHOT_RETENTION_MS);
+  const latest = snapshots.at(-1);
+  if (!latest || now - latest.ts >= SNAPSHOT_INTERVAL_MS * 0.8) {
+    snapshots.push({
+      ts: now,
+      m: markets.map((market) => [
+        market.symbol,
+        Number(market.markPrice) || 0,
+        Number(market.openInterestUsd) || 0,
+        Number(market.fundingHourlyPct) || 0
+      ])
+    });
+  }
+  try {
+    localStorage.setItem(MARKET_SNAPSHOT_KEY, JSON.stringify(snapshots));
+  } catch {
+    snapshots = snapshots.slice(-96);
+    try { localStorage.setItem(MARKET_SNAPSHOT_KEY, JSON.stringify(snapshots)); } catch {}
+  }
+  return snapshots;
+}
+
+function snapshotMap(snapshot) {
+  return new Map((snapshot?.m || []).map(([symbol, price, oi, funding]) => [symbol, { price, oi, funding }]));
+}
+
+function findBaselineSnapshot(snapshots, minutes) {
+  const latestTs = snapshots.at(-1)?.ts;
+  if (!latestTs) return null;
+  const target = latestTs - minutes * 60 * 1000;
+  for (let index = snapshots.length - 1; index >= 0; index -= 1) {
+    if (snapshots[index].ts <= target) return snapshots[index];
+  }
+  return null;
+}
+
+function changeFrom(current, previous) {
+  const a = Number(current);
+  const b = Number(previous);
+  return Number.isFinite(a) && Number.isFinite(b) && b !== 0 ? (a / b - 1) * 100 : null;
+}
+
+function clamp(value, min, max) {
+  return Math.min(max, Math.max(min, value));
+}
+
+function scannerSignal(market, priceChange, oiChange) {
+  if (oiChange == null || priceChange == null) {
+    const extreme = Math.abs(market.fundingHourlyPct) >= 0.02;
+    return {
+      score: extreme ? 25 : 0,
+      label: extreme ? '資金費率極端' : '等待歷史資料',
+      tone: extreme ? 'danger' : 'muted'
+    };
+  }
+
+  const funding = Math.abs(Number(market.fundingHourlyPct) || 0);
+  let score = 0;
+  score += clamp(Math.max(oiChange, 0) / 20 * 45, 0, 45);
+  score += priceChange >= -2 && priceChange <= 4 ? 25 : priceChange > 4 && priceChange <= 9 ? 12 : 0;
+  score += funding <= 0.005 ? 15 : funding <= 0.01 ? 10 : funding <= 0.02 ? 4 : 0;
+  score += market.volume24h >= 10_000_000 ? 15 : market.volume24h >= 1_000_000 ? 10 : market.volume24h >= 300_000 ? 5 : 0;
+  if (priceChange > 12) score -= 25;
+  if (funding > 0.02) score -= 20;
+  score = Math.round(clamp(score, 0, 100));
+
+  if (funding >= 0.02) return { score, label: '多空擁擠警戒', tone: 'danger' };
+  if (oiChange >= 5 && priceChange >= -2 && priceChange <= 4 && funding <= 0.01) return { score, label: '疑似提前建倉', tone: 'good' };
+  if (oiChange >= 5 && priceChange > 4 && priceChange <= 10 && funding <= 0.015) return { score, label: '新部位推升', tone: 'good' };
+  if (oiChange >= 5 && priceChange <= -2) return { score, label: '新增空單可能', tone: 'warn' };
+  if (oiChange <= -5 && priceChange >= 3) return { score, label: '軋空／空單回補', tone: 'warn' };
+  if (oiChange <= -5 && priceChange <= -3) return { score, label: '多單去槓桿', tone: 'danger' };
+  if (Math.abs(oiChange) >= 4) return { score, label: 'OI 明顯異動', tone: 'warn' };
+  return { score, label: '一般波動', tone: 'muted' };
+}
+
+
 function usd(value, compact = true) {
   if (!Number.isFinite(Number(value))) return '—';
   return new Intl.NumberFormat('zh-TW', {
@@ -257,11 +350,111 @@ function SourceStatus({ sources }) {
   return <div className="source-row">{items.map(([label, ok]) => <span key={label} className={`source-badge ${ok ? 'good' : 'bad'}`}>{ok ? '✓' : '×'} {label}</span>)}</div>;
 }
 
+function MarketScanner({ markets, snapshots, onClear }) {
+  const [timeframe, setTimeframe] = useState(15);
+  const [query, setQuery] = useState('');
+  const [minVolume, setMinVolume] = useState(1_000_000);
+  const [abnormalOnly, setAbnormalOnly] = useState(true);
+
+  const baseline = useMemo(() => findBaselineSnapshot(snapshots, timeframe), [snapshots, timeframe]);
+  const baselineMap = useMemo(() => snapshotMap(baseline), [baseline]);
+  const accumulatedMinutes = snapshots.length > 1
+    ? Math.floor((snapshots.at(-1).ts - snapshots[0].ts) / 60000)
+    : 0;
+
+  const rows = useMemo(() => {
+    return (markets || []).map((market) => {
+      const old = baselineMap.get(market.symbol);
+      const priceChange = old ? changeFrom(market.markPrice, old.price) : null;
+      const oiChange = old ? changeFrom(market.openInterestUsd, old.oi) : null;
+      const fundingDeltaBp = old ? (market.fundingHourlyPct - old.funding) * 100 : null;
+      const signal = scannerSignal(market, priceChange, oiChange);
+      return { ...market, priceChange, oiChange, fundingDeltaBp, signal };
+    })
+      .filter((row) => row.volume24h >= minVolume)
+      .filter((row) => !query || row.symbol.toLowerCase().includes(query.trim().toLowerCase()))
+      .filter((row) => !abnormalOnly || row.signal.score >= 35 || row.signal.tone === 'danger')
+      .sort((a, b) => b.signal.score - a.signal.score || Math.abs(b.oiChange || 0) - Math.abs(a.oiChange || 0))
+      .slice(0, 40);
+  }, [markets, baselineMap, query, minVolume, abnormalOnly]);
+
+  return (
+    <section className="panel scanner-panel">
+      <div className="section-head">
+        <div>
+          <h2>OI／Funding 異動掃描器</h2>
+          <p>每 15 分鐘在你的瀏覽器保存一次市場快照，找出價格尚未大漲但 OI 已增加的市場。</p>
+        </div>
+        <span className="chip">V1.2 新增</span>
+      </div>
+
+      <div className="scanner-status">
+        <span className={baseline ? 'positive' : 'warning'}>
+          {baseline ? `已可比較近 ${timeframe} 分鐘` : `資料累積中：目前約 ${accumulatedMinutes} 分鐘`}
+        </span>
+        <span>快照 {snapshots.length} 份｜只存在此瀏覽器，最多保留 48 小時</span>
+      </div>
+
+      <div className="scanner-controls">
+        <div className="timeframe-tabs">
+          {[15, 60, 240].map((minutes) => (
+            <button key={minutes} className={timeframe === minutes ? 'active' : ''} onClick={() => setTimeframe(minutes)}>
+              {minutes < 60 ? `${minutes}m` : `${minutes / 60}h`}
+            </button>
+          ))}
+        </div>
+        <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜尋幣種" />
+        <select value={minVolume} onChange={(event) => setMinVolume(Number(event.target.value))}>
+          <option value="0">不限成交量</option>
+          <option value="300000">24h量 ≥ 30萬</option>
+          <option value="1000000">24h量 ≥ 100萬</option>
+          <option value="10000000">24h量 ≥ 1,000萬</option>
+        </select>
+        <label className="check-control"><input type="checkbox" checked={abnormalOnly} onChange={(event) => setAbnormalOnly(event.target.checked)} />只看異常</label>
+        <button className="text-button scanner-clear" onClick={onClear}>清除本機歷史</button>
+      </div>
+
+      {!baseline && (
+        <div className="scanner-empty">
+          已建立第一份快照。保持頁面開啟或稍後再回來，約 15 分鐘後就會開始顯示 OI 與價格變化；1 小時、4 小時欄位會隨時間累積。
+        </div>
+      )}
+
+      <div className="table-wrap">
+        <table className="scanner-table">
+          <thead><tr>
+            <th>市場</th><th>異常分數</th><th>價格變化</th><th>OI 變化</th><th>目前 OI</th><th>24h 成交量</th><th>Funding／小時</th><th>Funding 變化</th><th>訊號解讀</th>
+          </tr></thead>
+          <tbody>
+            {rows.map((row) => (
+              <tr key={row.symbol}>
+                <td><b>{row.symbol}</b><small className={levelClass(row.change24hPct)}>{pct(row.change24hPct, 1)}／24h</small></td>
+                <td><strong className={row.signal.score >= 70 ? 'positive' : row.signal.score >= 45 ? 'warning' : ''}>{row.signal.score}</strong></td>
+                <td className={levelClass(row.priceChange)}>{pct(row.priceChange, 2)}</td>
+                <td className={levelClass(row.oiChange)}>{pct(row.oiChange, 2)}</td>
+                <td>{usd(row.openInterestUsd)}</td>
+                <td>{usd(row.volume24h)}</td>
+                <td className={Math.abs(row.fundingHourlyPct) >= 0.02 ? 'negative' : row.fundingHourlyPct < 0 ? 'positive' : ''}>{row.fundingHourlyPct.toFixed(4)}%</td>
+                <td className={levelClass(row.fundingDeltaBp)}>{row.fundingDeltaBp == null ? '—' : `${row.fundingDeltaBp >= 0 ? '+' : ''}${row.fundingDeltaBp.toFixed(3)} bp`}</td>
+                <td><span className={`signal-tag ${row.signal.tone}`}>{row.signal.label}</span></td>
+              </tr>
+            ))}
+            {!rows.length && <tr><td colSpan="9" className="empty-cell">目前沒有符合篩選條件的市場。</td></tr>}
+          </tbody>
+        </table>
+      </div>
+      <p className="scanner-note">判讀原則：OI 增加只代表新部位增加，無法單獨確認多空方向；必須搭配價格與 Funding。此功能用來縮小觀察名單，不是自動進場訊號。</p>
+    </section>
+  );
+}
+
+
 export default function Home() {
   const [days, setDays] = useState(90);
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
+  const [marketSnapshots, setMarketSnapshots] = useState([]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -284,6 +477,21 @@ export default function Home() {
     return () => clearInterval(timer);
   }, [load]);
 
+  useEffect(() => {
+    setMarketSnapshots(readMarketSnapshots());
+  }, []);
+
+  useEffect(() => {
+    if (!data?.markets?.length) return;
+    setMarketSnapshots(saveMarketSnapshot(data.markets));
+  }, [data]);
+
+  const clearMarketHistory = () => {
+    localStorage.removeItem(MARKET_SNAPSHOT_KEY);
+    const fresh = data?.markets?.length ? saveMarketSnapshot(data.markets) : [];
+    setMarketSnapshots(fresh);
+  };
+
   return <main>
     <header className="topbar">
       <div className="brand"><div className="logo">H</div><div><h1>Hyperliquid 作戰中心</h1><p>平台營運 × HYPE 強弱 × 個人部位風控</p></div></div>
@@ -298,7 +506,7 @@ export default function Home() {
     <div className="container">
       <div className="status-row">
         <span className={`status ${error ? 'bad' : loading ? 'loading' : 'good'}`}>{error ? '資料異常' : loading ? '資料載入中' : '即時資料正常'}</span>
-        <span>版本 {data?.version ?? '1.1.0'}｜最後更新：{data ? new Date(data.updatedAt).toLocaleString('zh-TW') : '—'}</span>
+        <span>版本 {data?.version ?? '1.2.0'}｜最後更新：{data ? new Date(data.updatedAt).toLocaleString('zh-TW') : '—'}</span>
       </div>
       {error && <div className="error">{error}<button onClick={load}>重試</button></div>}
       {data && <SourceStatus sources={data.sources} />}
@@ -329,10 +537,7 @@ export default function Home() {
 
       <PositionPanel price={data?.hype?.markPrice} />
 
-      <section className="panel">
-        <div className="section-head"><div><h2>主要永續市場</h2><p>依 24 小時名目成交量排序。</p></div><span className="chip">即時</span></div>
-        <div className="table-wrap"><table><thead><tr><th>市場</th><th>標記價格</th><th>24h 成交量</th><th>未平倉量</th><th>資金費率／小時</th></tr></thead><tbody>{data?.topMarkets?.map((market) => <tr key={market.symbol}><td><b>{market.symbol}</b></td><td>{usd(market.markPrice, false)}</td><td>{usd(market.volume24h)}</td><td>{usd(market.openInterestUsd)}</td><td className={market.fundingHourlyPct > 0.01 ? 'warning' : market.fundingHourlyPct < 0 ? 'positive' : ''}>{market.fundingHourlyPct.toFixed(4)}%</td></tr>)}</tbody></table></div>
-      </section>
+      <MarketScanner markets={data?.markets} snapshots={marketSnapshots} onClear={clearMarketHistory} />
 
       <footer>資料來源：Hyperliquid 官方 Info API、DefiLlama。網站不連接錢包、不執行交易。健康分數會依可取得的資料重新正規化，避免單一缺值或單一指標過度影響結果。</footer>
     </div>

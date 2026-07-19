@@ -14,3 +14,8 @@ V1.1 重點：
 把這個資料夾中的 `app` 資料夾上傳到現有 GitHub repository，覆蓋原本的 `app`。Vercel 會在 GitHub commit 後自動重新部署。
 
 資料來源：Hyperliquid 官方 Info API、DefiLlama 公開 API。
+
+
+## V1.2
+
+新增 OI／Funding 異動掃描器，利用瀏覽器本機快照比較 15m、1h、4h 市場變化。

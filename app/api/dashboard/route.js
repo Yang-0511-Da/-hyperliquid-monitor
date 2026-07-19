@@ -271,12 +271,14 @@ export async function GET(request) {
       const ctx = contexts[index] || {};
       const markPrice = num(ctx.markPx);
       const openInterestCoins = num(ctx.openInterest);
+      const prevDayPrice = num(ctx.prevDayPx);
       return {
         symbol: market.name,
         markPrice,
         volume24h: num(ctx.dayNtlVlm),
         openInterestUsd: openInterestCoins * markPrice,
-        fundingHourlyPct: num(ctx.funding) * 100
+        fundingHourlyPct: num(ctx.funding) * 100,
+        change24hPct: prevDayPrice ? (markPrice / prevDayPrice - 1) * 100 : null
       };
     });
 
@@ -315,7 +317,7 @@ export async function GET(request) {
     });
 
     return NextResponse.json({
-      version: '1.1.0',
+      version: '1.2.0',
       updatedAt: new Date().toISOString(),
       days,
       hype: {
@@ -350,7 +352,8 @@ export async function GET(request) {
         hype: hypeCandles.slice(-days).map((c) => ({ time: num(c.t), close: num(c.c), volume: num(c.v) })),
         btc: btcCandles.slice(-days).map((c) => ({ time: num(c.t), close: num(c.c), volume: num(c.v) }))
       },
-      topMarkets: markets.sort((a, b) => b.volume24h - a.volume24h).slice(0, 12),
+      topMarkets: [...markets].sort((a, b) => b.volume24h - a.volume24h).slice(0, 12),
+      markets: [...markets].sort((a, b) => b.volume24h - a.volume24h),
       sources: {
         hyperliquid: true,
         defillamaTvl: Boolean(protocol),
