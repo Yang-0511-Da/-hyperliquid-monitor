@@ -13,56 +13,8 @@ const DEFAULT_POSITION = {
   reserve: 1000
 };
 
-const MARKET_SNAPSHOT_KEY = 'hl-market-snapshots-v1';
-const SNAPSHOT_INTERVAL_MS = 15 * 60 * 1000;
-const SNAPSHOT_RETENTION_MS = 48 * 60 * 60 * 1000;
-
-function readMarketSnapshots() {
-  try {
-    const parsed = JSON.parse(localStorage.getItem(MARKET_SNAPSHOT_KEY) || '[]');
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
-
-function saveMarketSnapshot(markets) {
-  if (!Array.isArray(markets) || !markets.length) return readMarketSnapshots();
-  const now = Date.now();
-  let snapshots = readMarketSnapshots().filter((item) => item?.ts >= now - SNAPSHOT_RETENTION_MS);
-  const latest = snapshots.at(-1);
-  if (!latest || now - latest.ts >= SNAPSHOT_INTERVAL_MS * 0.8) {
-    snapshots.push({
-      ts: now,
-      m: markets.map((market) => [
-        market.symbol,
-        Number(market.markPrice) || 0,
-        Number(market.openInterestUsd) || 0,
-        Number(market.fundingHourlyPct) || 0
-      ])
-    });
-  }
-  try {
-    localStorage.setItem(MARKET_SNAPSHOT_KEY, JSON.stringify(snapshots));
-  } catch {
-    snapshots = snapshots.slice(-96);
-    try { localStorage.setItem(MARKET_SNAPSHOT_KEY, JSON.stringify(snapshots)); } catch {}
-  }
-  return snapshots;
-}
-
 function snapshotMap(snapshot) {
   return new Map((snapshot?.m || []).map(([symbol, price, oi, funding]) => [symbol, { price, oi, funding }]));
-}
-
-function findBaselineSnapshot(snapshots, minutes) {
-  const latestTs = snapshots.at(-1)?.ts;
-  if (!latestTs) return null;
-  const target = latestTs - minutes * 60 * 1000;
-  for (let index = snapshots.length - 1; index >= 0; index -= 1) {
-    if (snapshots[index].ts <= target) return snapshots[index];
-  }
-  return null;
 }
 
 function changeFrom(current, previous) {
@@ -350,17 +302,22 @@ function SourceStatus({ sources }) {
   return <div className="source-row">{items.map(([label, ok]) => <span key={label} className={`source-badge ${ok ? 'good' : 'bad'}`}>{ok ? '✓' : '×'} {label}</span>)}</div>;
 }
 
-function MarketScanner({ markets, snapshots, onClear }) {
+function formatMinutes(minutes) {
+  if (!Number.isFinite(Number(minutes))) return '—';
+  if (minutes < 60) return `${minutes} 分鐘`;
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  return rest ? `${hours} 小時 ${rest} 分鐘` : `${hours} 小時`;
+}
+
+function MarketScanner({ markets, history, historyError, onRefresh }) {
   const [timeframe, setTimeframe] = useState(15);
   const [query, setQuery] = useState('');
   const [minVolume, setMinVolume] = useState(1_000_000);
   const [abnormalOnly, setAbnormalOnly] = useState(true);
 
-  const baseline = useMemo(() => findBaselineSnapshot(snapshots, timeframe), [snapshots, timeframe]);
+  const baseline = history?.baselines?.[String(timeframe)] || null;
   const baselineMap = useMemo(() => snapshotMap(baseline), [baseline]);
-  const accumulatedMinutes = snapshots.length > 1
-    ? Math.floor((snapshots.at(-1).ts - snapshots[0].ts) / 60000)
-    : 0;
 
   const rows = useMemo(() => {
     return (markets || []).map((market) => {
@@ -378,22 +335,36 @@ function MarketScanner({ markets, snapshots, onClear }) {
       .slice(0, 40);
   }, [markets, baselineMap, query, minVolume, abnormalOnly]);
 
+  const cloudReady = Boolean(history?.configured);
+  const latestText = history?.latestAt
+    ? new Date(history.latestAt).toLocaleString('zh-TW')
+    : '尚無快照';
+
   return (
     <section className="panel scanner-panel">
       <div className="section-head">
         <div>
           <h2>OI／Funding 異動掃描器</h2>
-          <p>每 15 分鐘在你的瀏覽器保存一次市場快照，找出價格尚未大漲但 OI 已增加的市場。</p>
+          <p>雲端每 15 分鐘保存全市場快照，即使關閉網站也會持續累積。</p>
         </div>
-        <span className="chip">V1.2 新增</span>
+        <span className="chip">V1.3 雲端版</span>
       </div>
 
       <div className="scanner-status">
         <span className={baseline ? 'positive' : 'warning'}>
-          {baseline ? `已可比較近 ${timeframe} 分鐘` : `資料累積中：目前約 ${accumulatedMinutes} 分鐘`}
+          {!cloudReady
+            ? '雲端快照尚未設定'
+            : baseline
+              ? `實際比較：${formatMinutes(baseline.actualMinutes)}`
+              : `${timeframe < 60 ? `${timeframe} 分鐘` : `${timeframe / 60} 小時`}歷史資料不足`}
         </span>
-        <span>快照 {snapshots.length} 份｜只存在此瀏覽器，最多保留 48 小時</span>
+        <span>
+          雲端快照 {history?.snapshotCount ?? 0} 份｜最新：{latestText}
+          {history?.latestAgeMinutes != null ? `（約 ${history.latestAgeMinutes} 分鐘前）` : ''}
+        </span>
       </div>
+
+      {historyError && <div className="scanner-empty">雲端歷史讀取失敗：{historyError}</div>}
 
       <div className="scanner-controls">
         <div className="timeframe-tabs">
@@ -411,12 +382,16 @@ function MarketScanner({ markets, snapshots, onClear }) {
           <option value="10000000">24h量 ≥ 1,000萬</option>
         </select>
         <label className="check-control"><input type="checkbox" checked={abnormalOnly} onChange={(event) => setAbnormalOnly(event.target.checked)} />只看異常</label>
-        <button className="text-button scanner-clear" onClick={onClear}>清除本機歷史</button>
+        <button className="text-button scanner-clear" onClick={onRefresh}>更新雲端歷史</button>
       </div>
 
-      {!baseline && (
+      {!baseline && !historyError && (
         <div className="scanner-empty">
-          已建立第一份快照。保持頁面開啟或稍後再回來，約 15 分鐘後就會開始顯示 OI 與價格變化；1 小時、4 小時欄位會隨時間累積。
+          {!cloudReady
+            ? '請先完成 Supabase 資料庫、Vercel 環境變數與 Supabase Cron 設定。'
+            : history?.snapshotCount
+              ? `已有快照，但尚未累積足夠的 ${timeframe < 60 ? `${timeframe} 分鐘` : `${timeframe / 60} 小時`}間隔。`
+              : '雲端資料庫尚無快照。完成排程後可先手動執行一次快照端點測試。'}
         </div>
       )}
 
@@ -454,16 +429,30 @@ export default function Home() {
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
-  const [marketSnapshots, setMarketSnapshots] = useState([]);
+  const [scannerHistory, setScannerHistory] = useState(null);
+  const [scannerHistoryError, setScannerHistoryError] = useState('');
 
   const load = useCallback(async () => {
     setLoading(true);
     setError('');
+    setScannerHistoryError('');
     try {
-      const response = await fetch(`/api/dashboard?days=${days}`, { cache: 'no-store' });
-      const result = await response.json();
-      if (!response.ok) throw new Error(result.error || '資料載入失敗');
-      setData(result);
+      const [dashboardResponse, historyResponse] = await Promise.all([
+        fetch(`/api/dashboard?days=${days}`, { cache: 'no-store' }),
+        fetch('/api/scanner-history', { cache: 'no-store' })
+      ]);
+
+      const dashboardResult = await dashboardResponse.json();
+      if (!dashboardResponse.ok) throw new Error(dashboardResult.error || '資料載入失敗');
+      setData(dashboardResult);
+
+      const historyResult = await historyResponse.json();
+      if (historyResponse.ok) {
+        setScannerHistory(historyResult);
+      } else {
+        setScannerHistory(historyResult);
+        setScannerHistoryError(historyResult.error || '雲端歷史讀取失敗');
+      }
     } catch (e) {
       setError(e.message);
     } finally {
@@ -477,20 +466,6 @@ export default function Home() {
     return () => clearInterval(timer);
   }, [load]);
 
-  useEffect(() => {
-    setMarketSnapshots(readMarketSnapshots());
-  }, []);
-
-  useEffect(() => {
-    if (!data?.markets?.length) return;
-    setMarketSnapshots(saveMarketSnapshot(data.markets));
-  }, [data]);
-
-  const clearMarketHistory = () => {
-    localStorage.removeItem(MARKET_SNAPSHOT_KEY);
-    const fresh = data?.markets?.length ? saveMarketSnapshot(data.markets) : [];
-    setMarketSnapshots(fresh);
-  };
 
   return <main>
     <header className="topbar">
@@ -506,7 +481,7 @@ export default function Home() {
     <div className="container">
       <div className="status-row">
         <span className={`status ${error ? 'bad' : loading ? 'loading' : 'good'}`}>{error ? '資料異常' : loading ? '資料載入中' : '即時資料正常'}</span>
-        <span>版本 {data?.version ?? '1.2.0'}｜最後更新：{data ? new Date(data.updatedAt).toLocaleString('zh-TW') : '—'}</span>
+        <span>版本 {data?.version ?? '1.3.0'}｜最後更新：{data ? new Date(data.updatedAt).toLocaleString('zh-TW') : '—'}</span>
       </div>
       {error && <div className="error">{error}<button onClick={load}>重試</button></div>}
       {data && <SourceStatus sources={data.sources} />}
@@ -537,9 +512,9 @@ export default function Home() {
 
       <PositionPanel price={data?.hype?.markPrice} />
 
-      <MarketScanner markets={data?.markets} snapshots={marketSnapshots} onClear={clearMarketHistory} />
+      <MarketScanner markets={data?.markets} history={scannerHistory} historyError={scannerHistoryError} onRefresh={load} />
 
-      <footer>資料來源：Hyperliquid 官方 Info API、DefiLlama。網站不連接錢包、不執行交易。健康分數會依可取得的資料重新正規化，避免單一缺值或單一指標過度影響結果。</footer>
+      <footer>資料來源：Hyperliquid 官方 Info API、DefiLlama、Supabase 雲端快照。網站不連接錢包、不執行交易。健康分數會依可取得的資料重新正規化，避免單一缺值或單一指標過度影響結果。</footer>
     </div>
   </main>;
 }

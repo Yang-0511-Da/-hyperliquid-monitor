@@ -1,15 +1,11 @@
-# Hyperliquid 作戰中心 V1.2
+# V1.3.1 更新步驟
 
-## 新增：OI／Funding 異動掃描器
+1. 先建立 Supabase 專案。
+2. 在 Supabase SQL Editor 執行 `supabase-setup.sql`。
+3. 在 Vercel Project Settings → Environment Variables 加入三個變數。
+4. 將本 ZIP 的 `app` 資料夾上傳 GitHub，覆蓋原本 `app`。
+5. Vercel 部署完成後，在 Supabase Cron 建立每 15 分鐘 HTTP Job。
+6. 先手動執行一次 Job，確認回傳 `ok: true`。
+7. 回網站按「更新雲端歷史」。
 
-- 讀取 Hyperliquid 全部永續市場，而非只顯示成交量前 12 名。
-- 每 15 分鐘在瀏覽器本機保存一次市場快照。
-- 可比較 15 分鐘、1 小時、4 小時的價格與 OI 變化。
-- 顯示 Funding 當前值與變化。
-- 依 OI、價格、Funding、成交量產生透明規則式異常分數。
-- 可搜尋幣種、設定最低成交量與只看異常市場。
-- 快照只存在目前瀏覽器，最多保留 48 小時，不上傳錢包或個人資料。
-
-## 使用方式
-
-首次開啟會建立第一份快照。約 15 分鐘後可使用 15m 比較；1 小時與 4 小時比較會隨時間累積。網站每 5 分鐘自動更新，但快照約每 15 分鐘保存一次。
+注意：Vercel Hobby 的 Cron 只能每天執行一次，因此本版使用 Supabase Cron 負責 15 分鐘排程。

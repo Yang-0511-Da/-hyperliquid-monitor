@@ -1,21 +1,25 @@
-# Hyperliquid 作戰中心 V1.1
+# Hyperliquid 作戰中心 V1.3.1
 
-V1.1 重點：
+V1.3 將 OI／Funding 掃描器從瀏覽器本機快照改成 Supabase 雲端快照。
 
-- 修正健康分數：改用多項指標加權，缺少資料時自動重新正規化。
-- 新增營運趨勢：平台永續成交量、Fees、Revenue、TVL 的 7 日／30 日變化。
-- OI／成交量只作壓力提示，不再單獨大幅拉低健康分數。
-- 相對強弱改成「HYPE 近 30 日相對 BTC 相差幾個百分點」。
-- 新增資料來源狀態，第三方 API 暫時不可用時不會拖垮整個頁面。
-- 我的部位預設網格區間改為 40–80，並加入恢復預設按鈕。
+## 核心改動
 
-## 更新部署
+- 關閉網站、電腦休眠後仍可持續累積市場資料。
+- 雲端每 15 分鐘保存一次 Hyperliquid 全永續市場快照。
+- 15m、1h、4h 使用各自對應的歷史快照，不再共用錯誤基準。
+- 顯示實際比較時間、最新快照時間與資料不足狀態。
+- 快照只保存市場公開資料，不保存錢包或個人部位。
+- 自動刪除 7 天前的快照。
 
-把這個資料夾中的 `app` 資料夾上傳到現有 GitHub repository，覆蓋原本的 `app`。Vercel 會在 GitHub commit 後自動重新部署。
+## 需要設定
 
-資料來源：Hyperliquid 官方 Info API、DefiLlama 公開 API。
+1. Supabase 專案與 `market_snapshots` 資料表。
+2. Vercel 環境變數：
+   - `SUPABASE_URL`
+   - `SUPABASE_SECRET_KEY`（建議使用 `sb_secret_...`）
+   - `CRON_SECRET`
+3. Supabase Cron 每 15 分鐘呼叫：
+   - `https://你的網址.vercel.app/api/cron/snapshot`
+   - Header：`x-cron-secret: 你的 CRON_SECRET`
 
-
-## V1.2
-
-新增 OI／Funding 異動掃描器，利用瀏覽器本機快照比較 15m、1h、4h 市場變化。
+詳細 SQL 請見 `supabase-setup.sql`。
